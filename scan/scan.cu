@@ -27,6 +27,26 @@ static inline int nextPow2(int n) {
     return n;
 }
 
+__global__ void
+upsweep(int N, int two_d, int* data) {
+    int two_dplus1 = two_d << 1;
+    int index = (blockIdx.x * blockDim.x + threadIdx.x) * two_dplus1;
+    if(index < N) {
+        data[index + two_dplus1 - 1] += data[index + two_d - 1];
+    }
+}
+
+__global__ void
+downsweep(int N, int two_d, int* data) {
+    int two_dplus1 = two_d << 1;
+    int index = (blockIdx.x * blockDim.x + threadIdx.x) * two_dplus1;
+    if(index < N) {
+        int t = data[index + two_d - 1];
+        data[index + two_d - 1] = data[index + two_dplus1 - 1];
+        data[index + two_dplus1 - 1] += t;
+    }
+}
+
 // exclusive_scan --
 //
 // Implementation of an exclusive scan on global memory array `input`,
@@ -53,8 +73,20 @@ void exclusive_scan(int* input, int N, int* result)
     // on the CPU.  Your implementation will need to make multiple calls
     // to CUDA kernel functions (that you must write) to implement the
     // scan.
-
-
+    
+    // upsweep phase
+    for(int two_d = 1; two_d <= (N>>1); two_d <<= 1) {
+        int numThreads = N / (two_d << 1);
+        int numBlocks = (numThreads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        upsweep<<<numBlocks, THREADS_PER_BLOCK>>>(N, two_d, result);
+    }
+    cudaMemset(result + (N - 1), 0, sizeof(int));
+    // downsweep phase
+    for(int two_d = (N>>1); two_d >= 1; two_d >>= 1) {
+        int numThreads = N / (two_d << 1);
+        int numBlocks = (numThreads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        downsweep<<<numBlocks, THREADS_PER_BLOCK>>>(N, two_d, result);
+    }
 }
 
 
@@ -140,6 +172,23 @@ double cudaScanThrust(int* inarray, int* end, int* resultarray) {
     return overallDuration; 
 }
 
+__global__ void
+mark_repeats(int N, int* input, int* output) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if(index < N - 1) {
+        output[index] = (input[index] == input[index + 1]) ? 1 : 0;
+    } else if(index == N - 1) {
+        output[index] = 0;
+    }
+}
+
+__global__ void
+scatter_repeats(int N, int* pos, int* marks, int* output) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if(index < N && marks[index]) {
+        output[pos[index]] = index;
+    }
+}
 
 // find_repeats --
 //
@@ -160,8 +209,26 @@ int find_repeats(int* device_input, int length, int* device_output) {
     // exclusive_scan function with them. However, your implementation
     // must ensure that the results of find_repeats are correct given
     // the actual array length.
+    int rounded_length = nextPow2(length);
+    int *marks;
+    int *pos;
+    cudaMalloc((void **)&marks, rounded_length * sizeof(int));
+    cudaMalloc((void **)&pos, rounded_length * sizeof(int));
 
-    return 0; 
+    int numThreads = length;
+    int numBlocks = (numThreads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+    // Example: device_input = {1,2,2,1,1,1,3,5,3,3}
+    mark_repeats<<<numBlocks, THREADS_PER_BLOCK>>>(length, device_input, device_output); 
+    cudaMemcpy(marks, device_output, length * sizeof(int), cudaMemcpyDeviceToDevice); // marks now marks repeats
+    // marks = {0,1,0,1,1,0,0,0,1,0}
+    exclusive_scan(device_output, length, device_output);
+    cudaMemcpy(pos, device_output, length * sizeof(int), cudaMemcpyDeviceToDevice); // pos now has prefix sum of marks
+    // pos = {0,0,1,1,2,3,3,3,3,4}
+    int total;
+    cudaMemcpy(&total, pos + (length-1), sizeof(int), cudaMemcpyDeviceToHost);
+    scatter_repeats<<<numBlocks, THREADS_PER_BLOCK>>>(length, pos, marks, device_output);
+    // device_output = {1,3,4,8,...}
+    return total; 
 }
 
 

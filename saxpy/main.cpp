@@ -2,8 +2,10 @@
 #include <stdio.h>
 #include <getopt.h>
 #include <string>
+#include "CycleTimer.h"
 
 void saxpyCuda(int N, float alpha, float* x, float* y, float* result);
+void saxpySerial(int N, float alpha, float* x, float* y, float* result);
 void printCudaInfo();
 
 
@@ -13,7 +15,6 @@ void usage(const char* progname) {
     printf("  -n  --arraysize <INT>  Number of elements in arrays\n");
     printf("  -?  --help             This message\n");
 }
-
 
 int main(int argc, char** argv)
 {
@@ -58,6 +59,11 @@ int main(int argc, char** argv)
     printf("Running 3 timing tests:\n");
     for (int i=0; i<3; i++) {
       saxpyCuda(N, alpha, xarray, yarray, resultarray);
+    }
+
+    printf("Running 3 timing tests (serial):\n");
+    for (int i=0; i<3; i++) {
+        saxpySerial(N, alpha, xarray, yarray, resultarray);
     }
 
     delete [] xarray;
