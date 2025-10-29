@@ -20,6 +20,8 @@ class CudaRenderer : public CircleRenderer {
   float* cudaDeviceRadius;
   float* cudaDeviceImageData;
 
+  int cellLength;
+
  public:
   CudaRenderer();
   virtual ~CudaRenderer();

@@ -30,7 +30,7 @@ static inline int nextPow2(int n) {
 __global__ void
 upsweep(int N, int two_d, int* data) {
     int two_dplus1 = two_d << 1;
-    int index = (blockIdx.x * blockDim.x + threadIdx.x) * two_dplus1;
+    size_t index = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * two_dplus1;
     if(index < N) {
         data[index + two_dplus1 - 1] += data[index + two_d - 1];
     }
@@ -39,7 +39,7 @@ upsweep(int N, int two_d, int* data) {
 __global__ void
 downsweep(int N, int two_d, int* data) {
     int two_dplus1 = two_d << 1;
-    int index = (blockIdx.x * blockDim.x + threadIdx.x) * two_dplus1;
+    size_t index = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * two_dplus1;
     if(index < N) {
         int t = data[index + two_d - 1];
         data[index + two_d - 1] = data[index + two_dplus1 - 1];
@@ -74,18 +74,21 @@ void exclusive_scan(int* input, int N, int* result)
     // to CUDA kernel functions (that you must write) to implement the
     // scan.
     
+    int _N = nextPow2(N);
+    if (_N > N) cudaMemset(result + N, 0, (_N - N) * sizeof(int));
+
     // upsweep phase
-    for(int two_d = 1; two_d <= (N>>1); two_d <<= 1) {
-        int numThreads = N / (two_d << 1);
+    for(int two_d = 1; two_d <= (_N>>1); two_d <<= 1) {
+        int numThreads = _N / (two_d << 1);
         int numBlocks = (numThreads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
-        upsweep<<<numBlocks, THREADS_PER_BLOCK>>>(N, two_d, result);
+        upsweep<<<numBlocks, THREADS_PER_BLOCK>>>(_N, two_d, result);
     }
-    cudaMemset(result + (N - 1), 0, sizeof(int));
+    cudaMemset(result + (_N - 1), 0, sizeof(int));
     // downsweep phase
-    for(int two_d = (N>>1); two_d >= 1; two_d >>= 1) {
-        int numThreads = N / (two_d << 1);
+    for(int two_d = (_N>>1); two_d >= 1; two_d >>= 1) {
+        int numThreads = _N / (two_d << 1);
         int numBlocks = (numThreads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
-        downsweep<<<numBlocks, THREADS_PER_BLOCK>>>(N, two_d, result);
+        downsweep<<<numBlocks, THREADS_PER_BLOCK>>>(_N, two_d, result);
     }
 }
 

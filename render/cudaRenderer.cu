@@ -31,6 +31,8 @@ struct GlobalConstants {
     int imageWidth;
     int imageHeight;
     float* imageData;
+
+    int cellLength;
 };
 
 // Global variable that is in scope, but read-only, for all cuda
@@ -379,50 +381,35 @@ shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
     // END SHOULD-BE-ATOMIC REGION
 }
 
-// kernelRenderCircles -- (CUDA device code)
+// kernelRenderPixel -- (CUDA device code)
 //
-// Each thread renders a circle.  Since there is no protection to
-// ensure order of update or mutual exclusion on the output image, the
-// resulting image will be incorrect.
-__global__ void kernelRenderCircles() {
+// Each thread renders a pixel. It will loop over all circles to
+// determine which circles affect this pixel.
+__global__ void kernelRenderPixel() {
 
     int index = blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (index >= cuConstRendererParams.numCircles)
+    if (index >= cuConstRendererParams.imageWidth * cuConstRendererParams.imageHeight)
         return;
 
-    int index3 = 3 * index;
+    int imageWidth = cuConstRendererParams.imageWidth;
+    int imageHeight = cuConstRendererParams.imageHeight;
+    int cellLength = cuConstRendererParams.cellLength;
 
-    // read position and radius
-    float3 p = *(float3*)(&cuConstRendererParams.position[index3]);
-    float  rad = cuConstRendererParams.radius[index];
+    int numCellCols = (imageWidth + cellLength - 1) / cellLength;
+    int cellX = index % numCellCols;
+    int cellY = index / numCellCols;
 
-    // compute the bounding box of the circle. The bound is in integer
-    // screen coordinates, so it's clamped to the edges of the screen.
-    short imageWidth = cuConstRendererParams.imageWidth;
-    short imageHeight = cuConstRendererParams.imageHeight;
-    short minX = static_cast<short>(imageWidth * (p.x - rad));
-    short maxX = static_cast<short>(imageWidth * (p.x + rad)) + 1;
-    short minY = static_cast<short>(imageHeight * (p.y - rad));
-    short maxY = static_cast<short>(imageHeight * (p.y + rad)) + 1;
-
-    // a bunch of clamps.  Is there a CUDA built-in for this?
-    short screenMinX = (minX > 0) ? ((minX < imageWidth) ? minX : imageWidth) : 0;
-    short screenMaxX = (maxX > 0) ? ((maxX < imageWidth) ? maxX : imageWidth) : 0;
-    short screenMinY = (minY > 0) ? ((minY < imageHeight) ? minY : imageHeight) : 0;
-    short screenMaxY = (maxY > 0) ? ((maxY < imageHeight) ? maxY : imageHeight) : 0;
-
-    float invWidth = 1.f / imageWidth;
-    float invHeight = 1.f / imageHeight;
-
-    // for all pixels in the bonding box
-    for (int pixelY=screenMinY; pixelY<screenMaxY; pixelY++) {
-        float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * imageWidth + screenMinX)]);
-        for (int pixelX=screenMinX; pixelX<screenMaxX; pixelX++) {
-            float2 pixelCenterNorm = make_float2(invWidth * (static_cast<float>(pixelX) + 0.5f),
-                                                 invHeight * (static_cast<float>(pixelY) + 0.5f));
-            shadePixel(index, pixelCenterNorm, p, imgPtr);
-            imgPtr++;
+    for(int pixelX = cellX*cellLength; pixelX < min((cellX+1)*cellLength, imageWidth); pixelX++) {
+        for (int pixelY = cellY*cellLength; pixelY < min((cellY+1)*cellLength, imageHeight); pixelY++) {
+            for (int circleIndex=0; circleIndex < cuConstRendererParams.numCircles; circleIndex++) {
+                float3 p = *(float3*)(&cuConstRendererParams.position[3 * circleIndex]);
+                float2 pixelCenterNorm = make_float2(
+                    (static_cast<float>(pixelX) + 0.5f) / cuConstRendererParams.imageWidth,
+                    (static_cast<float>(pixelY) + 0.5f) / cuConstRendererParams.imageHeight);
+                float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * cuConstRendererParams.imageWidth + pixelX)]);
+                shadePixel(circleIndex, pixelCenterNorm, p, imgPtr);
+            }
         }
     }
 }
@@ -444,6 +431,8 @@ CudaRenderer::CudaRenderer() {
     cudaDeviceColor = NULL;
     cudaDeviceRadius = NULL;
     cudaDeviceImageData = NULL;
+
+    cellLength = 10;
 }
 
 CudaRenderer::~CudaRenderer() {
@@ -549,6 +538,7 @@ CudaRenderer::setup() {
     params.color = cudaDeviceColor;
     params.radius = cudaDeviceRadius;
     params.imageData = cudaDeviceImageData;
+    params.cellLength = cellLength;
 
     cudaMemcpyToSymbol(cuConstRendererParams, &params, sizeof(GlobalConstants));
 
@@ -638,8 +628,10 @@ CudaRenderer::render() {
 
     // 256 threads per block is a healthy number
     dim3 blockDim(256, 1);
-    dim3 gridDim((numCircles + blockDim.x - 1) / blockDim.x);
+    int numCellCols = (image->width + cellLength - 1) / cellLength;
+    int numCellRows = (image->height + cellLength - 1) / cellLength;
+    dim3 gridDim((numCellCols*numCellRows + blockDim.x - 1) / blockDim.x);
 
-    kernelRenderCircles<<<gridDim, blockDim>>>();
+    kernelRenderPixel<<<gridDim, blockDim>>>();
     cudaDeviceSynchronize();
 }
