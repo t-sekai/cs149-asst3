@@ -14,12 +14,11 @@
 #include "sceneLoader.h"
 #include "util.h"
 
-#include <thrust/scan.h>
-#include <thrust/device_ptr.h>
-#include <thrust/device_malloc.h>
-#include <thrust/device_free.h>
+#define SCAN_BLOCK_DIM 256 // must be power of two
+#define CELL_LENGTH 16 // must be sqrt of SCAN_BLOCK_DIM
 
-#define THREADS_PER_BLOCK 256
+#include "circleBoxTest.cu_inl"
+#include "exclusiveScan.cu_inl"
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // Putting all the cuda kernels here
@@ -324,39 +323,6 @@ __global__ void kernelAdvanceSnowflake() {
 }
 
 // HERE ARE ALL MY CUSTOM CUDA KERNELS
-// exclusive_scan from part 2 (thrust)
-
-__global__ void
-mark_active_cells(int* cellFlags) {
-    int circleIndex = blockIdx.x * blockDim.x + threadIdx.x;
-    if (circleIndex >= cuConstRendererParams.numCircles)
-        return;
-    // find circle bbox in cells
-    float3 center = *(float3*)(&cuConstRendererParams.position[3 * circleIndex]);
-    float radius = cuConstRendererParams.radius[circleIndex];
-    float xmin = center.x - radius, xmax = center.x + radius;
-    float ymin = center.y - radius, ymax = center.y + radius;
-    int x0 = max(0, (int)(floorf(xmin * cuConstRendererParams.imageWidth))) / cuConstRendererParams.cellLength;
-    int x1 = min(cuConstRendererParams.imageWidth - 1, (int)(ceilf(xmax * cuConstRendererParams.imageWidth))) / cuConstRendererParams.cellLength;
-    int y0 = max(0, (int)(floorf(ymin * cuConstRendererParams.imageHeight))) / cuConstRendererParams.cellLength;
-    int y1 = min(cuConstRendererParams.imageHeight - 1, (int)(ceilf(ymax * cuConstRendererParams.imageHeight))) / cuConstRendererParams.cellLength;
-    if(x0 > x1 || y0 > y1) return; // off screen
-    for(int cy = y0; cy <= y1; cy++) {
-        int base = cy * cuConstRendererParams.numCellCols;
-        for(int cx = x0; cx <= x1; cx++) {
-            int cellIndex = base + cx;
-            atomicOr(&cellFlags[cellIndex], 1);
-        }
-    }
-}
-
-__global__ void
-scatter_active_cells(int N, int* pos, int* marks, int* output) {
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if(index < N && marks[index]) {
-        output[pos[index]] = index;
-    }
-}
 
 // shadePixel -- (CUDA device code)
 //
@@ -364,19 +330,17 @@ scatter_active_cells(int N, int* pos, int* marks, int* output) {
 // pixel from the circle.  Update of the image is done in this
 // function.  Called by kernelRenderCircles()
 __device__ __inline__ void
-shadePixelLocal(int circleIndex, float2 pixelCenter, float cx, float cy, float cz, float3* out_rgb, float* out_alpha, bool* out_hit) {
+shadePixelLocal(int circleIndex, float2 pixelCenter, float3 p, float4 *acc_rgba) {
 
-    float diffX = cx - pixelCenter.x;
-    float diffY = cy - pixelCenter.y;
+    float diffX = p.x - pixelCenter.x;
+    float diffY = p.y - pixelCenter.y;
     float pixelDist = diffX * diffX + diffY * diffY;
 
     float rad = cuConstRendererParams.radius[circleIndex];;
     float maxDist = rad * rad;
 
     // circle does not contribute to the image
-    if (pixelDist > maxDist)
-        *out_hit = false;
-        return;
+    if (pixelDist > maxDist) return;
 
     float3 rgb;
     float alpha;
@@ -398,7 +362,7 @@ shadePixelLocal(int circleIndex, float2 pixelCenter, float cx, float cy, float c
         float normPixelDist = sqrt(pixelDist) / rad;
         rgb = lookupColor(normPixelDist);
 
-        float maxAlpha = .6f + .4f * (1.f-cz);
+        float maxAlpha = .6f + .4f * (1.f-p.z);
         maxAlpha = kCircleMaxAlpha * fmaxf(fminf(maxAlpha, 1.f), 0.f); // kCircleMaxAlpha * clamped value
         alpha = maxAlpha * exp(-1.f * falloffScale * normPixelDist * normPixelDist);
 
@@ -409,89 +373,78 @@ shadePixelLocal(int circleIndex, float2 pixelCenter, float cx, float cy, float c
         alpha = .5f;
     }
 
-    *out_rgb = rgb;
-    *out_alpha = alpha;
-    *out_hit = true;
-}
-
-__device__ bool circleIntersectsCell(float cx, float cy, float r, float x0, float x1, float y0, float y1)
-{
-    float closestX = fminf(fmaxf(cx, x0), x1);
-    float closestY = fminf(fmaxf(cy, y0), y1);
-    float dx = cx - closestX;
-    float dy = cy - closestY;
-    return (dx*dx + dy*dy) <= (r*r);
+    float oneMinusAlpha = 1.f - alpha;
+    acc_rgba->x = alpha * rgb.x + oneMinusAlpha * acc_rgba->x;
+    acc_rgba->y = alpha * rgb.y + oneMinusAlpha * acc_rgba->y;
+    acc_rgba->z = alpha * rgb.z + oneMinusAlpha * acc_rgba->z;
+    acc_rgba->w = alpha + acc_rgba->w;
 }
 
 // kernelRenderPixel -- (CUDA device code)
 //
 // Each thread renders a pixel. It will loop over all circles to
 // determine which circles affect this pixel.
-__global__ void kernelRenderPixel(int *d_activeCells) {
-    int index = blockIdx.x;
-    int cellIndex = d_activeCells[index];
+__global__ void kernelRenderPixel() {
+    // get cell and pixel info
     int imageWidth = cuConstRendererParams.imageWidth;
     int imageHeight = cuConstRendererParams.imageHeight;
-    int numCellCols = cuConstRendererParams.numCellCols;
-    int cellLength = cuConstRendererParams.cellLength;
     int numCircles = cuConstRendererParams.numCircles;
-
-    int cellX = cellIndex % numCellCols;
-    int cellY = cellIndex / numCellCols;
-    float cellNormX0 = cellX * cellLength / (float) imageWidth;
-    float cellNormX1 = fminf((cellX + 1) * cellLength / (float) imageWidth, 1.0f);
-    float cellNormY0 = cellY * cellLength / (float) imageHeight;
-    float cellNormY1 = fminf((cellY + 1) * cellLength / (float) imageHeight, 1.0f);
-
-    int pixelX = cellX * cellLength + threadIdx.x;
-    int pixelY = cellY * cellLength + threadIdx.y;
-    if (pixelX >= imageWidth || pixelY >= imageHeight) return;
-    float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * cuConstRendererParams.imageWidth + pixelX)]);
-    float4 acc_rgba = *imgPtr;
-    __shared__ int s_active;
-    __shared__ float s_cx, s_cy, s_cz;
-    for (int c = 0; c < numCircles; c++) {
-        if (threadIdx.x == 0 && threadIdx.y == 0) {
-            float3 p = *(float3*)(&cuConstRendererParams.position[3 * c]); // normalized point
-            float ccx = p.x;
-            float ccy = p.y;
-            float cr = cuConstRendererParams.radius[c];
-            int hitCell = circleIntersectsCell(ccx, ccy, cr,
-                cellNormX0, // x0 - left edge of cell
-                cellNormX1, // x1 - right edge of cell
-                cellNormY0,  // y0 - bottom edge of cell
-                cellNormY1 //y1 - top edge of cell
-            ) ? 1 : 0; 
-            s_active = hitCell;
-            if (hitCell) {
-                s_cx = ccx;
-                s_cy = ccy;
-                s_cz = p.z;
+    int cellX = blockIdx.x;
+    int cellY = blockIdx.y;
+    int linearThreadIdx = threadIdx.y * CELL_LENGTH + threadIdx.x;
+    int pixelX = cellX * CELL_LENGTH + threadIdx.x;
+    int pixelY = cellY * CELL_LENGTH + threadIdx.y;
+    float2 pixelCenterNorm = make_float2(
+        (static_cast<float>(pixelX) + 0.5f) / imageWidth,
+        (static_cast<float>(pixelY) + 0.5f) / imageHeight);
+    // compute the box bounds for this cell
+    float boxL = cellX * CELL_LENGTH / (float) imageWidth;
+    float boxR = fminf((cellX + 1) * CELL_LENGTH / (float) imageWidth, 1.0f);
+    float boxT = fminf((cellY + 1) * CELL_LENGTH / (float) imageHeight, 1.0f);
+    float boxB = cellY * CELL_LENGTH / (float) imageHeight;
+    // pointer to pixel in image
+    float4* imgPtr;
+    float4 acc_rgba;
+    bool validPixel = pixelX < imageWidth && pixelY < imageHeight;
+    if (validPixel) {
+        imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * cuConstRendererParams.imageWidth + pixelX)]);
+        acc_rgba = *imgPtr;
+    }
+    __shared__ uint circleFlags[SCAN_BLOCK_DIM];
+    __shared__ uint circlePrefixSum[SCAN_BLOCK_DIM];
+    __shared__ uint circlePrefixSumScratch[2*SCAN_BLOCK_DIM];
+    __shared__ int circleIndices[SCAN_BLOCK_DIM];
+    for (int batchStart = 0; batchStart < numCircles; batchStart += SCAN_BLOCK_DIM) {
+        // loop over circles in batches parallely using number of threads in block
+        // mark circles in this cell
+        int circleIndex = batchStart + linearThreadIdx;
+        circleFlags[linearThreadIdx] = 0;
+        if (circleIndex < numCircles) {
+            float3 p = *(float3*)(&cuConstRendererParams.position[3 * circleIndex]);
+            float rad = cuConstRendererParams.radius[circleIndex];
+            int inCell = circleInBox(p.x, p.y, rad, boxL, boxR, boxT, boxB);
+            if(inCell) circleFlags[threadIdx.y * CELL_LENGTH + threadIdx.x] = 1;
+        }
+        __syncthreads();
+        // scan to get positions
+        sharedMemExclusiveScan(linearThreadIdx, circleFlags, circlePrefixSum, circlePrefixSumScratch, SCAN_BLOCK_DIM);
+        __syncthreads();
+        int totalCirclesInCell = circlePrefixSum[SCAN_BLOCK_DIM - 1] + circleFlags[SCAN_BLOCK_DIM - 1];
+        // inline scatter
+        if(circleFlags[linearThreadIdx]) {
+            circleIndices[circlePrefixSum[linearThreadIdx]] = linearThreadIdx;
+        }
+        __syncthreads();
+        // shade pixel for circles in this batch
+        if (validPixel) {
+            for(int i = 0; i < totalCirclesInCell; i++) {
+                int actualCircleIdx = batchStart + circleIndices[i];
+                float3 p = *(float3*)(&cuConstRendererParams.position[3 * actualCircleIdx]); // normalized point
+                shadePixelLocal(actualCircleIdx, pixelCenterNorm, p, &acc_rgba);
             }
         }
-        __syncthreads();
-        if (!s_active) {
-            __syncthreads();
-            continue;
-        }
-
-        float2 pixelCenterNorm = make_float2(
-            (static_cast<float>(pixelX) + 0.5f) / cuConstRendererParams.imageWidth,
-            (static_cast<float>(pixelY) + 0.5f) / cuConstRendererParams.imageHeight);
-        float3 add_rgb;
-        float add_alpha;
-        bool hitPixel;
-        shadePixelLocal(c, pixelCenterNorm, s_cx, s_cy, s_cz, &add_rgb, &add_alpha, &hitPixel);
-        if (hitPixel) {
-            float oneMinusAlpha = 1.f - add_alpha;
-            acc_rgba.x = add_alpha * add_rgb.x + oneMinusAlpha * acc_rgba.x;
-            acc_rgba.y = add_alpha * add_rgb.y + oneMinusAlpha * acc_rgba.y;
-            acc_rgba.z = add_alpha * add_rgb.z + oneMinusAlpha * acc_rgba.z;
-            acc_rgba.w = add_alpha + acc_rgba.w;
-        }
-        __syncthreads();
     }
-    // *imgPtr = acc_rgba;
+    if (validPixel) *imgPtr = acc_rgba;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -512,7 +465,7 @@ CudaRenderer::CudaRenderer() {
     cudaDeviceRadius = NULL;
     cudaDeviceImageData = NULL;
 
-    cellLength = 16;
+    cellLength = CELL_LENGTH;
 }
 
 CudaRenderer::~CudaRenderer() {
@@ -707,38 +660,10 @@ CudaRenderer::advanceAnimation() {
 
 void
 CudaRenderer::render() {
-    dim3 blockDim(THREADS_PER_BLOCK, 1);
-    dim3 circleGridDim((numCircles + blockDim.x - 1) / blockDim.x);
-    int numCellCols = image->width / cellLength + 1;
-    int numCellRows = image->height / cellLength + 1;
-    int totalCells = numCellCols * numCellRows;
-    // (1) Get active cell list through marking and thrust scan
-    // mark active cells
-    int *d_cellFlags;
-    cudaMalloc(&d_cellFlags, sizeof(int) * totalCells);
-    cudaMemset(d_cellFlags, 0, sizeof(int) * totalCells);
-    mark_active_cells<<<circleGridDim, blockDim>>>(d_cellFlags);
-    // scan active cells
-    int *d_cellScan;
-    cudaMalloc(&d_cellScan, sizeof(int) * totalCells);
-    thrust::device_ptr<int> t_cellFlags(d_cellFlags);
-    thrust::device_ptr<int> t_cellScan(d_cellScan);
-    thrust::exclusive_scan(t_cellFlags, t_cellFlags + totalCells, t_cellScan);
-    int totalActiveCells, lastFlag;
-    cudaMemcpy(&totalActiveCells, d_cellScan + (totalCells-1), sizeof(int), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&lastFlag, d_cellFlags + (totalCells-1), sizeof(int), cudaMemcpyDeviceToHost);
-    totalActiveCells += lastFlag;
-    // scatter active cells
-    int *d_activeCells;
-    cudaMalloc(&d_activeCells, sizeof(int) * totalActiveCells);
-    dim3 scatterGridDim((totalCells + blockDim.x - 1) / blockDim.x);
-    scatter_active_cells<<<scatterGridDim, blockDim>>>(totalCells, d_cellScan, d_cellFlags, d_activeCells);
-    cudaFree(d_cellFlags);
-    cudaFree(d_cellScan);
-
-    // (2) Render pixels in active cells
-    dim3 activeCellGridDim(totalActiveCells);
-    dim3 pixelBlockDim(cellLength, cellLength);
-    kernelRenderPixel<<<activeCellGridDim, pixelBlockDim>>>(d_activeCells);
+    int numCellCols = (image->width + CELL_LENGTH - 1) / CELL_LENGTH;
+    int numCellRows = (image->height + CELL_LENGTH - 1) / CELL_LENGTH;
+    dim3 cellGridDim(numCellCols, numCellRows);
+    dim3 pixelBlockDim(CELL_LENGTH, CELL_LENGTH);
+    kernelRenderPixel<<<cellGridDim, pixelBlockDim>>>();
     cudaDeviceSynchronize();
 }
