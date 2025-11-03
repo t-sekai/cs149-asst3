@@ -134,7 +134,7 @@ void saxpySerial(int N,
     }
     double endTime = CycleTimer::currentSeconds();
     double overallDuration = endTime- startTime;
-    int totalBytes = 3 * N * sizeof(float);
+    int totalBytes = 4 * N * sizeof(float);
     printf("Effective BW by serial saxpy: %.3f ms \t[%.3f GB/s]\n", 1000.f * overallDuration, GBPerSec(totalBytes, overallDuration));
 }
 

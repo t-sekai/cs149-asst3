@@ -14,8 +14,8 @@
 #include "sceneLoader.h"
 #include "util.h"
 
-#define SCAN_BLOCK_DIM 256 // must be power of two
-#define CELL_LENGTH 16 // must be sqrt of SCAN_BLOCK_DIM
+#define SCAN_BLOCK_DIM 1024 // must be power of two
+#define CELL_LENGTH 32 // must be sqrt of SCAN_BLOCK_DIM
 
 #include "circleBoxTest.cu_inl"
 #include "exclusiveScan.cu_inl"

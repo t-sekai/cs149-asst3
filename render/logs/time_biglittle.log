@@ -21,10 +21,10 @@ Copying image data from device
 Wrote image file logs/output_0002.ppm
 Copying image data from device
 Wrote image file logs/output_0003.ppm
-Clear:    0.1082 ms
+Clear:    0.0939 ms
 Advance:  0.0019 ms
-Render:   15.1033 ms
-Total:    15.2134 ms
-File IO:  88.4334 ms
+Render:   15.2375 ms
+Total:    15.3333 ms
+File IO:  88.8091 ms
 
-Overall:  0.4146 sec (note units are seconds)
+Overall:  0.4166 sec (note units are seconds)

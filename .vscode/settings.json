@@ -1,0 +1,6 @@
+{
+    "files.associations": {
+        "random": "cpp",
+        "*.cu_inl": "cpp"
+    }
+}
